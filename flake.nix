@@ -18,14 +18,19 @@
             config.allowUnfree = true;
             config.cudaSupport = true;
           };
-          packages.default = pkg.default;
-          packages.servePkg = pkg.servePkg;
-          packages.engine-cpu  = pkg.engine-cpu;
-          packages.engine-cuda = pkg.engine-cuda;
-          packages.engine-rocm = pkg.engine-rocm;
+          # Package attributes are derivations; the callable builders and the
+          # override functions callPackage adds are kept out of `packages`.
+          packages = builtins.removeAttrs pkg [
+            "mkEngine" "mkVision" "override" "overrideDerivation"
+          ];
           devShells.default = pkgs.mkShell {
             packages = [ pkg.servePkg ];
             inputsFrom = [ pkg.servePkg ];
+            # The engine and the server launcher are both named `strata`, so
+            # expose the engine through an env var instead of PATH.
+            shellHook = ''
+              export STRATA_ENGINE="${pkg.engine-cuda}/bin/strata"
+            '';
           };
         };
     };

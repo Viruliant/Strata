@@ -11,15 +11,22 @@
 #       of packages such as: torch pyside6 shiboken6 etc.
 #
 # Usage:
-#   nix run                            # Desktop app (Tauri)
-#   nix build                          # Python serve environment
-#   nix build . --override-input strata.package.nix.backend cuda  # CUDA engine
-#   nix build . --override-input strata.package.nix.backend rocm   # ROCm engine
-#   nix develop                        # Dev shell with locked Python env
+#   nix run                                     # Desktop app (Tauri)
+#   nix build .#servePkg                        # Python server environment
+#   nix build .#engine-cuda                     # CUDA engine (sm_60, flash_next)
+#   nix build .#vision-cuda                     # CUDA image encoder
+#   nix develop                                 # Dev shell with locked Python env
 #
-# Variants via .override (nixpkgs pattern):
-#   strata = pkgs.callPackage ./nix/package.nix {};
-#   strata-cuda = strata.override { backend = "cuda"; };
+# Variants via callPackage or .override:
+#   strata = pkgs.callPackage ./nix/package.nix { cudaArch = "120"; };
+#   strata-cuda = strata.override { cudaArch = "75"; };
+#   engine = strata.mkEngine {
+#     backend = "cuda";
+#     cudaArches = [ "75" "86" ];
+#     geometry = "q4_lite";          # or geometryFile = /path/to/header.hpp
+#     experimentalSm60 = false;      # a non-flash shape and SM60 need a source fix
+#   };
+#   vision = strata.mkVision { backend = "cuda"; cudaArches = [ "75" "86" ]; };
 #
 # nixpkgs config (unfree + CUDA) comes from flake.nix via _module.args.pkgs,
 # so callers must pass a pkgs with that config enabled.
@@ -253,75 +260,52 @@ let
   };
 
   # -- Engine builder -------------------------------------------------------
-  # mkEngine { backend, ... } → derivation
-  #   backend = "cuda" | "rocm" | "cpu"
-  #
-  # Uses the .override / .overrideAttrs variant pattern (see nix/PackageVariants.md).
+  # mkEngine { backend, cudaArches, geometry, ... } → derivation
+  #   backend    = "cuda" | "rocm" | "cpu"
+  #   cudaArches = [ "60" "75" ]  → -DCMAKE_CUDA_ARCHITECTURES=60;75
+  #   geometry   = "flash_next" (default) | "q4_lite" | "q4_mid" | "q4_big" | "q4_deep"
+  #   geometryFile = a header outside the tree → -DSTRATA_GEOMETRY_FILE=<path>
+  #   experimentalSm60 = false for a non-flash shape: qsa_pattn.cu hardcodes
+  #                      flash-next when STRATA_EXPERIMENTAL_SM60 is on.
+  # `cudaArch` from the package arguments stays as the single-arch shortcut.
   mkEngine =
     { backend
-#     , cudaArch ? "120"
     , cudaArch ? "60"
+    , cudaArches ? [ cudaArch ]
+    , geometry ? "flash_next"
+    , geometryFile ? null
+    , experimentalSm60 ? true
     , extraCmakeFlags ? [ ]
-    }@args:
+    }:
     let
       isCuda = backend == "cuda";
       isRocm = backend == "rocm";
-      isCpu  = backend == "cpu";
 
       # GCC 14 for CUDA (nvcc rejects GCC > 14)
       stdenv = if isCuda then pkgs.gcc14Stdenv else pkgs.stdenv;
 
-      # CUDA toolkit (12.9)
-      cudaToolkit = pkgs.cudaPackages_12_9.cudatoolkit;
-      nvcc        = pkgs.cudaPackages_12_9.cuda_nvcc;
-
-      # ROCm toolkit
-      rocmRuntime = pkgs.rocmPackages.rocm-runtime;
-      rocblas     = pkgs.rocmPackages.rocblas;
-      hipRuntime  = pkgs.rocmPackages.clr;
-
-      # Common build tools
-      cmake' = pkgs.cmake;
-      ninja' = pkgs.ninja;
-
-      # Backend-specific inputs
-      nativeBuildInputs = [
-        cmake'
-        ninja'
-        pkgs.makeWrapper
-      ] ++ lib.optionals isCuda [ nvcc ];
-
-      buildInputs =
-        lib.optionals isCuda [
-          cudaToolkit
-          pkgs.cudaPackages_12_9.libcublas
-        ]
-        ++ lib.optionals isRocm [
-          rocmRuntime
-          hipRuntime
-          rocblas
-          pkgs.rocmPackages.miopen
-        ];
-
-      # CMake flags per backend
-      # enableParallelBuilding = false;
-      # buildPhase = "cmake --build $cmakeBuildDir -- -j 16";
       cmakeFlags = [
         "-DSTRATA_BUILD_TESTS=OFF"
         "-DSTRATA_ENABLE_SYCL=OFF"
         "-DSTRATA_BUILD_SPLIT=OFF"
       ]
-      ++ lib.optionals isCuda [
+      ++ lib.optionals isCuda ([
         "-DSTRATA_ENABLE_CUDA=ON"
-        "-DCMAKE_CUDA_ARCHITECTURES=${cudaArch}"
+        "-DCMAKE_CUDA_ARCHITECTURES=${lib.concatStringsSep ";" cudaArches}"
+      ] ++ lib.optionals experimentalSm60 [
         # Pascal/Volta (sm_60/70, e.g. Tesla P100) is refused by the CUDA backend
         # unless this is set; see cmake/backends/cuda.cmake.
         "-DSTRATA_EXPERIMENTAL_SM60=ON"
-      ]
+      ])
       ++ lib.optionals isRocm [
         "-DSTRATA_ENABLE_HIP=ON"
         "-DCMAKE_HIP_ARCHITECTURES=gfx1100"
-      ];
+      ]
+      ++ lib.optionals (geometry != "flash_next" || geometryFile != null) [
+        (if geometryFile != null then "-DSTRATA_GEOMETRY_FILE=${geometryFile}"
+         else "-DSTRATA_GEOMETRY=${geometry}")
+      ]
+      ++ extraCmakeFlags;
 
       pname = "strata-engine";
       version = "0.1.59.1";
@@ -332,17 +316,34 @@ let
       version = "0.1.59.1";
       src = ../.;
 
-      inherit nativeBuildInputs buildInputs cmakeFlags;
+      nativeBuildInputs = [
+        pkgs.cmake
+        pkgs.ninja
+        pkgs.makeWrapper
+      ] ++ lib.optionals isCuda [ pkgs.cudaPackages_12_9.cuda_nvcc ];
+
+      buildInputs =
+        lib.optionals isCuda [
+          pkgs.cudaPackages_12_9.cudatoolkit
+          pkgs.cudaPackages_12_9.libcublas
+        ]
+        ++ lib.optionals isRocm [
+          pkgs.rocmPackages.rocm-runtime
+          pkgs.rocmPackages.clr
+          pkgs.rocmPackages.rocblas
+          pkgs.rocmPackages.miopen
+        ];
+
+      inherit cmakeFlags;
 
       # Environment variables the build scripts expect
       env = lib.optionalAttrs isCuda {
-        CUDA_HOME = "${cudaToolkit}";
-        CUDA_PATH = "${cudaToolkit}";
-        # CUDAHOSTCXX = "${pkgs.stdenv.cc}/bin/c++";
+        CUDA_HOME = "${pkgs.cudaPackages_12_9.cudatoolkit}";
+        CUDA_PATH = "${pkgs.cudaPackages_12_9.cudatoolkit}";
         CUDAHOSTCXX = "${pkgs.gcc14}/bin/g++";
       } // lib.optionalAttrs isRocm {
-        ROCM_PATH = "${rocmRuntime}";
-        HIP_PATH = "${hipRuntime}";
+        ROCM_PATH = "${pkgs.rocmPackages.rocm-runtime}";
+        HIP_PATH = "${pkgs.rocmPackages.clr}";
       };
 
       installPhase = ''
@@ -361,11 +362,80 @@ let
       '';
 
       meta = with lib; {
-        description = "Strata engine — ${backend} backend";
+        description = "Strata engine — ${backend} backend, ${geometry} geometry";
         platforms = platforms.linux;
-        maintainers = [];
       };
     });
+
+  # -- Vision encoder builder ------------------------------------------------
+  # mkVision { backend, cudaArches, hipArches } → bin/strata-vision (or strata-vision-hip).
+  # tools/vision is its own CMake project; its GPU backend must match the engine's.
+  mkVision =
+    { backend ? "cuda"
+    , cudaArch ? "60"
+    , cudaArches ? [ cudaArch ]
+    , hipArches ? [ "gfx1100" ]
+    , extraCmakeFlags ? [ ]
+    }:
+    let
+      isCuda = backend == "cuda";
+      isRocm = backend == "rocm";
+
+      stdenv = if isCuda then pkgs.gcc14Stdenv else pkgs.stdenv;
+      exe = if isRocm then "strata-vision-hip" else "strata-vision";
+
+      cmakeFlags = [
+        "-DSTRATA_PORTABLE=OFF"
+      ] ++ lib.optionals isCuda [
+        "-DSTRATA_VISION_CUDA=ON"
+        "-DCMAKE_CUDA_ARCHITECTURES=${lib.concatStringsSep ";" cudaArches}"
+      ] ++ lib.optionals isRocm [
+        "-DSTRATA_VISION_HIP=ON"
+        "-DSTRATA_VISION_HIP_ARCHS=${lib.concatStringsSep ";" hipArches}"
+      ] ++ extraCmakeFlags;
+    in
+    stdenv.mkDerivation {
+      pname = "strata-vision";
+      version = "0.1.59.1";
+      src = ../.;
+
+      # configurePhase builds in ./build; from there the project is ../tools/vision
+      cmakeDir = "../tools/vision";
+
+      nativeBuildInputs = [
+        pkgs.cmake
+        pkgs.ninja
+      ] ++ lib.optionals isCuda [ pkgs.cudaPackages_12_9.cuda_nvcc ];
+
+      buildInputs = lib.optionals isCuda [
+        pkgs.cudaPackages_12_9.cudatoolkit
+        pkgs.cudaPackages_12_9.libcublas
+      ];
+
+      inherit cmakeFlags;
+
+      env = lib.optionalAttrs isCuda {
+        CUDA_HOME = "${pkgs.cudaPackages_12_9.cudatoolkit}";
+        CUDA_PATH = "${pkgs.cudaPackages_12_9.cudatoolkit}";
+        CUDAHOSTCXX = "${pkgs.gcc14}/bin/g++";
+      };
+
+      buildPhase = ''
+        runHook preBuild
+        cmake --build . --target strata-vision
+        runHook postBuild
+      '';
+
+      installPhase = ''
+        mkdir -p $out/bin
+        cp bin/${exe} $out/bin/
+      '';
+
+      meta = with lib; {
+        description = "Strata image encoder — ${backend} backend";
+        platforms = platforms.linux;
+      };
+    };
 
   # -- CUDA paths for setup.py engine compilation --------------------------
   # The Nix CUDA split means nvcc lives in cuda_nvcc but headers/libs are in cudatoolkit.
@@ -428,8 +498,12 @@ let
         ln -s "$f" "$out/bin/${pname}-env/"
       done
 
+      # server.py imports `serve.*` and `strata_control.*`; keep the source layout.
       mkdir -p $out/share/${pname}
-      tar -cf - -C ${../serve} . | tar -xf - -C $out/share/${pname}/
+      cp -r ${../serve} $out/share/${pname}/serve
+      cp -r ${../strata_control} $out/share/${pname}/strata_control
+      cp -r ${../strata_cli} $out/share/${pname}/strata_cli
+      cp -r ${../tools} $out/share/${pname}/tools
       chmod -R u+w $out/share/${pname}
 
       # Copy setup.py and requirements files for setup command
@@ -438,7 +512,8 @@ let
 
       cat > $out/bin/${pname} <<'LAUNCHER'
       #!@BASH@
-      exec @OUT@/bin/@NAME@-env/python3 @OUT@/share/@NAME@/server.py "$@"
+      export PYTHONPATH=@OUT@/share/@NAME@
+      exec @OUT@/bin/@NAME@-env/python3 @OUT@/share/@NAME@/serve/server.py "$@"
       LAUNCHER
       sed -i 's|@BASH@|@BASHVAL@|' $out/bin/${pname}
       sed -i "s|@BASHVAL@|${pkgs.bash}/bin/bash|" $out/bin/${pname}
@@ -472,16 +547,20 @@ let
     };
   });
 
-  # -- Engine variants ------------------------------------------------------
+  # -- Presets --------------------------------------------------------------
   engine-cpu = mkEngine { backend = "cpu"; };
   engine-cuda = mkEngine { backend = "cuda"; inherit cudaArch; };
   engine-rocm = mkEngine { backend = "rocm"; };
 
+  vision-cpu = mkVision { backend = "cpu"; };
+  vision-cuda = mkVision { backend = "cuda"; inherit cudaArch; };
+
 in
 
 # Default: Desktop app (Tauri) for `nix run`
-# Other packages available: servePkg, engine-cpu, engine-cuda, engine-rocm
+# mkEngine / mkVision are callable builders, not packages (see flake.nix).
 {
   default = desktopPkg;
-  inherit desktopPkg servePkg engine-cpu engine-cuda engine-rocm;
+  inherit desktopPkg servePkg engine-cpu engine-cuda engine-rocm
+          vision-cpu vision-cuda mkEngine mkVision;
 }

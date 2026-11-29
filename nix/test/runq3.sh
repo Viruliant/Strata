@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Serve the IQ3_S files installed in DIR through Strata's OpenAI-compatible API.
 # Run from inside `nix develop` in this checkout: ./nix/test/runq3.sh /path/to/dir
+# The engine must already be built with Nix; set STRATA_ENGINE to its binary, or
+# leave the default of ./result/bin/strata (nix build .#engine-cuda --out-link result).
 # It prints a smoke-test answer to "Who is the 1st president of the United States"
 # once the server is ready, then keeps the server in the foreground.
 # STRATA_SMOKE_EXIT=1 stops the server after that test (for automated checks).
@@ -26,12 +28,12 @@ SHARD2=Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf
 MODEL=qwen3.8-flash-next-iq3_s
 PROMPT='Who is the 1st president of the United States'
 PORT=8080
-LINK=/tmp/opencode/strata-engine-iq3s
+EXE=${STRATA_ENGINE:-$REPO/result/bin/strata}
 CFG=$TARGET/strata-iq3_s.json
 SERVER_LOG=$TARGET/strata-server.log
 PACK=$TARGET/pack
 
-for tool in nix curl python3; do
+for tool in curl python3; do
   command -v "$tool" >/dev/null 2>&1 || {
     printf 'error: %s is missing; run this script from inside `nix develop`.\n' "$tool" >&2
     exit 1
@@ -80,12 +82,8 @@ sys.exit(0 if ok else 1)
 PY
 }
 
-mkdir -p -- /tmp/opencode
-printf 'Ensuring the Nix-built CUDA engine is available...\n'
-(cd "$REPO" && nix build --out-link "$LINK" '.#engine-cuda')
-EXE=$(readlink -f "$LINK")/bin/strata
 [[ -x $EXE ]] || {
-  printf 'error: no engine at %s.\n' "$EXE" >&2
+  printf 'error: no engine at %s; build it with `nix build .#engine-cuda --out-link result`.\n' "$EXE" >&2
   exit 1
 }
 
