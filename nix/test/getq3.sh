@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Download the pinned ISTA-DASLab IQ3_S quant of Qwen3.8-Flash-Next into DIR.
 # Run from inside `nix develop` in this checkout: ./nix/test/getq3.sh /path/to/dir
+# The dev shell's locked Python is required: setup.py's MTP tools need numpy.
 # If the files are already installed, this script exits without changing anything.
 set -euo pipefail
 
@@ -28,6 +29,8 @@ HF=${HF_ENDPOINT:-https://huggingface.co}
 HF=${HF%/}
 MARKER=$TARGET/.strata-iq3_s-installed
 PACK=$TARGET/pack
+MTP=$TARGET/mtp
+RT=$MTP/rt
 
 for tool in curl sha256sum python3; do
   command -v "$tool" >/dev/null 2>&1 || {
@@ -45,18 +48,19 @@ right_size() {
   [[ -f $file ]] && [[ $(size_of "$file") == "$want" ]]
 }
 
-tokenizer_ok() {
-  local f
-  for f in vocab.json merges.txt token_type.json chat_template.jinja tokenizer.json; do
-    [[ -s $TARGET/tokenizer/$f ]] || return 1
-  done
+# setup.py's --prepare-pack writes the pack and its tokenizer together.
+pack_ok() {
+  [[ -s $PACK/native_experts.txt && -s $PACK/index.txt && -s $PACK/tokenizer/vocab.json ]]
 }
 
-pack_ok() { [[ -s $PACK/native_experts.txt && -s $PACK/index.txt ]]; }
+# setup.py's MTP pipeline writes these runtime files; runq3.sh passes RT to --mtp.
+mtp_ok() {
+  [[ -s $RT/experts.bin && -s $RT/dense.bin && -s $RT/dense.txt && -s $RT/draft_vocab.bin ]]
+}
 
 # A marked, complete install is left completely alone: no hash, no download, no writing.
 if [[ -f $MARKER ]] && right_size "$TARGET/$SHARD1" "$SIZE1" &&
-   right_size "$TARGET/$SHARD2" "$SIZE2" && tokenizer_ok && pack_ok; then
+   right_size "$TARGET/$SHARD2" "$SIZE2" && pack_ok && mtp_ok; then
   printf 'IQ3_S is already installed in %s; nothing to do.\n' "$TARGET"
   exit 0
 fi
@@ -97,21 +101,29 @@ get_shard() {
 get_shard "$SHARD1" "$SIZE1" "$SHA1"
 get_shard "$SHARD2" "$SIZE2" "$SHA2"
 
-if ! tokenizer_ok; then
-  printf 'Extracting the tokenizer from %s\n' "$SHARD1"
-  python3 "$REPO/tools/strata_tokenizer.py" --gguf "$TARGET/$SHARD1" --out "$TARGET"
+if ! pack_ok; then
+  printf 'Preparing the tokenizer and native pack with setup.py...\n'
+  python3 "$REPO/setup.py" --prepare-pack "$PACK" --gguf-dir "$TARGET" \
+    --family qwen --model IQ3_S
 fi
-tokenizer_ok || {
-  printf 'error: the tokenizer in %s/tokenizer is incomplete.\n' "$TARGET" >&2
+pack_ok || {
+  printf 'error: the pack in %s is incomplete.\n' "$PACK" >&2
   exit 1
 }
 
-if ! pack_ok; then
-  printf 'Preparing the native pack for this CPU from the GGUF shards...\n'
-  python3 "$REPO/tools/iq_pack.py" --gguf "$TARGET/$SHARD1" --out "$PACK"
+if ! mtp_ok; then
+  printf 'Preparing the MTP draft layer with setup.py tools (about 5 GB)...\n'
+  if [[ ! -s $MTP/mtp-q2_0.gguf ]]; then
+    python3 "$REPO/tools/mtp_fetch.py" fetch --out "$MTP"
+    python3 "$REPO/tools/mtp_pack.py" --src "$MTP" --experts q2_0 \
+      --out "$MTP/mtp-q2_0.gguf"
+  fi
+  python3 "$REPO/tools/mtp_rt.py" --gguf "$MTP/mtp-q2_0.gguf" --out "$RT"
+  mkdir -p -- "$RT"
+  cp -f -- "$REPO/data/draft_vocab.bin" "$RT/draft_vocab.bin"
 fi
-pack_ok || {
-  printf 'error: the native pack in %s is incomplete.\n' "$PACK" >&2
+mtp_ok || {
+  printf 'error: the MTP draft layer in %s is incomplete.\n' "$RT" >&2
   exit 1
 }
 

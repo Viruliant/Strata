@@ -32,6 +32,8 @@ EXE=${STRATA_ENGINE:-$REPO/result/bin/strata}
 CFG=$TARGET/strata-iq3_s.json
 SERVER_LOG=$TARGET/strata-server.log
 PACK=$TARGET/pack
+TOKENIZER=$PACK/tokenizer
+[[ -s $TOKENIZER/vocab.json ]] || TOKENIZER=$TARGET/tokenizer
 
 for tool in curl python3; do
   command -v "$tool" >/dev/null 2>&1 || {
@@ -39,7 +41,7 @@ for tool in curl python3; do
     exit 1
   }
 done
-for f in "$SHARD1" "$SHARD2" tokenizer/vocab.json pack/native_experts.txt; do
+for f in "$SHARD1" "$SHARD2" pack/native_experts.txt; do
   [[ -s $TARGET/$f ]] || {
     printf 'error: %s/%s is missing; run getq3.sh %s first.\n' "$TARGET" "$f" "$TARGET" >&2
     exit 1
@@ -88,9 +90,10 @@ PY
 }
 
 python3 - "$CFG" "$EXE" "$REPO" "$PACK" "$TARGET/$SHARD1" "$TARGET/$SHARD2" \
-  "$TARGET/tokenizer" "$TARGET/strata-iq3_s.engine.log" "$REPO/data/expert-profile.bin" <<'PY'
-import json, sys
-cfg_path, exe, cwd, pack, native, ple, tokenizer, log, profile = sys.argv[1:10]
+  "$TOKENIZER" "$TARGET/strata-iq3_s.engine.log" "$REPO/data/expert-profile.bin" \
+  "$TARGET/mtp/rt" <<'PY'
+import json, os, sys
+cfg_path, exe, cwd, pack, native, ple, tokenizer, log, profile, mtp = sys.argv[1:11]
 cfg = {
     "exe": exe,
     "args": ["--pack", pack, "--native", native, "--ple-gguf", ple,
@@ -108,9 +111,11 @@ cfg = {
     "gpu": [0, 1],
     "layer_split": "auto",
     "parallel": 1,
-    "mtp": False,
+    "mtp": True,
     "host": "127.0.0.1",
 }
+if os.path.isfile(os.path.join(mtp, "experts.bin")):   # setup.py's draft layer, when it has been fetched
+    cfg["args"] += ["--mtp", mtp, "--spec-min-p", "0.5"]
 with open(cfg_path, "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2)
     f.write("\n")
@@ -137,7 +142,7 @@ trap on_signal INT TERM
 
 printf 'Starting Strata on %s\n' "$TARGET"
 (cd "$REPO" && LD_LIBRARY_PATH=/run/opengl-driver/lib \
-  python3 serve/server.py --engine strata --config "$CFG" --port "$PORT") \
+  python3 strata.py serve --config "$CFG" --port "$PORT") \
   >>"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 
