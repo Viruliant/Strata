@@ -98,7 +98,7 @@ cfg = {
     "exe": exe,
     "args": ["--pack", pack, "--native", native, "--ple-gguf", ple,
              "--expert-profile", profile, "--expert-cache", "auto",
-             "--max-context", "32768", "--kv", "q4_0", "--prefill", "auto",
+             "--max-context", "131072", "--kv", "q4_0", "--prefill", "auto",
              "--spec", "4"],
     "cwd": cwd,
     "tokenizer": tokenizer,
