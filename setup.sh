@@ -9,6 +9,11 @@ if [ -f terminal/setup.py ]; then
   [ -e terminal/.venv ] || { [ -x .venv/bin/python ] && mv .venv terminal/.venv; }
   cd terminal || exit 1
 fi
+# `nix develop` already has the locked Python and every wheel, and Nix builds the engine: skip the venv and let
+# setup.py run on that interpreter (it is in CONTROL mode there, so it installs nothing and builds nothing).
+if [ -n "${STRATA_NIX:-}" ]; then
+  exec python3 setup.py "$@"
+fi
 # A bundled Python runtime (the python/ folder of the terminal archive) is used when it is there: nothing to find,
 # install or download. (./setup.sh --setup, --update)
 if [ -x python/bin/python3 ]; then

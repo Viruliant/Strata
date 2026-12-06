@@ -112,10 +112,10 @@ let
     # Host frontend: builds the React/Vite UI
     hostDist = pkgs.buildNpmPackage {
       pname = "strata-host";
-      version = "0.2.14";
-      src = ../apps/host;
+      version = "0.2.28";
+      src = ../app/host;
       npmDeps = pkgs.fetchNpmDeps {
-        src = ../apps/host;
+        src = ../app/host;
         hash = "sha256-Y64w7UCnm3ZOhabqLkITsbC8n0HqzGZmY4cOkV67U+M=";
       };
 
@@ -127,14 +127,14 @@ let
     # Tauri app: Rust build that packages the frontend + Rust binary
     tauriSrc = pkgs.rustPlatform.buildRustPackage {
       pname = "strata-desktop-src";
-      version = "0.2.14";
-      src = ../apps/desktop/src-tauri;
+      version = "0.2.28";
+      src = ../app/desktop/src-tauri;
       doCheck = false;  # placeholder server triggers test failure
 
       # Use cargo vendor to fetch deps into Nix store
       # (enabled by default as of nixpkgs 25.05)
       cargoLock = {
-        lockFile = ../apps/desktop/src-tauri/Cargo.lock;
+        lockFile = ../app/desktop/src-tauri/Cargo.lock;
       };
 
       # Rust toolchain + pkg-config for GTK/WebKit detection
@@ -190,9 +190,9 @@ let
         # Create a parent directory structure so ../../host works
         mkdir -p ../host
         ln -sf ${hostDist} ../host/dist
-        cp ${../apps/host/package.json} ../host/package.json
+        cp ${../app/host/package.json} ../host/package.json
         # Use the real host server
-        cp -r ${../apps/host/server}/. ../host/server/
+        cp -r ${../app/host/server}/. ../host/server/
 
         # Create placeholder dirs for other Tauri bundle resources
         mkdir -p resources/node resources/control resources/harness resources/engine-bundle
@@ -218,7 +218,7 @@ let
 
   in pkgs.stdenv.mkDerivation {
     pname = "strata-desktop";
-    version = "0.2.14";
+    version = "0.2.28";
     src = tauriSrc;
 
     nativeBuildInputs = [ pkgs.makeWrapper ];
@@ -242,8 +242,8 @@ let
           '<dict>' \
           '  <key>CFBundleName</key><string>Strata</string>' \
           '  <key>CFBundleIdentifier</key><string>ai.strata.desktop</string>' \
-          '  <key>CFBundleVersion</key><string>0.2.14</string>' \
-          '  <key>CFBundleShortVersionString</key><string>0.2.14</string>' \
+          '  <key>CFBundleVersion</key><string>0.2.28</string>' \
+          '  <key>CFBundleShortVersionString</key><string>0.2.28</string>' \
           '  <key>CFBundleExecutable</key><string>Strata</string>' \
           '  <key>CFBundlePackageType</key><string>APPL</string>' \
           '  <key>CFBundleIconFile</key><string>Icon</string>' \
@@ -308,13 +308,13 @@ let
       ++ extraCmakeFlags;
 
       pname = "strata-engine";
-      version = "0.1.59.1";
+      version = "0.1.74";
 
     in
     stdenv.mkDerivation (rec {
       pname = "strata-engine";
-      version = "0.1.59.1";
-      src = ../.;
+      version = "0.1.74";
+      src = ../engine;
 
       nativeBuildInputs = [
         pkgs.cmake
@@ -396,11 +396,8 @@ let
     in
     stdenv.mkDerivation {
       pname = "strata-vision";
-      version = "0.1.59.1";
-      src = ../.;
-
-      # configurePhase builds in ./build; from there the project is ../tools/vision
-      cmakeDir = "../tools/vision";
+      version = "0.1.74";
+      src = ../terminal/tools/vision;
 
       nativeBuildInputs = [
         pkgs.cmake
@@ -437,108 +434,44 @@ let
       };
     };
 
-  # -- CUDA paths for setup.py engine compilation --------------------------
-  # The Nix CUDA split means nvcc lives in cuda_nvcc but headers/libs are in cudatoolkit.
-  # setup.py computes toolkit root from nvcc location, so we need to override it.
-  cudaBuildEnv = let
-    cudaToolkit = pkgs.cudaPackages_12_9.cudatoolkit;
-    nvcc        = pkgs.cudaPackages_12_9.cuda_nvcc;
-    gcc14       = pkgs.gcc14;
-  in {
-    # Point STRATA_NVCC to the actual nvcc (not the symlink in merged toolkit)
-    STRATA_NVCC = "${nvcc}/bin/nvcc";
-    # CUDA_PATH to the merged toolkit (has headers + libs)
-    CUDA_PATH = "${cudaToolkit}";
-    CUDA_HOME = "${cudaToolkit}";
-    CUDA_TOOLKIT_ROOT_DIR = "${cudaToolkit}";
-    # GCC 14 (nvcc rejects GCC > 14)
-    CC = "${gcc14}/bin/gcc";
-    CXX = "${gcc14}/bin/g++";
-    CUDAHOSTCXX = "${gcc14}/bin/g++";
-    # Add nvcc bin to PATH so cmake finds it
-    PATH = "${nvcc}/bin:${cudaToolkit}/bin";
-  };
-
   # -- Python serve environment ---------------------------------------------
-  # Still available for `nix build` or development.
+  # Python and every wheel come from appPythonEnv (uv2nix lock). The engine is
+  # built by Nix below, so nothing here downloads, pip-installs or compiles.
   servePkg = pkgs.stdenv.mkDerivation (rec {
     pname = "strata";
-    version = "0.1.59.1";
+    version = "0.2.28";
     src = ../.;
     mainProgram = "${pname}";
 
-    nativeBuildInputs = [
-      appPythonEnv
-      pkgs.makeWrapper
-      pkgs.cudaPackages_12_9.cudatoolkit  # headers + libs for engine build
-      pkgs.cudaPackages_12_9.cuda_nvcc    # nvcc compiler
-      pkgs.gcc14                          # host compiler (nvcc rejects GCC > 14)
-    ];
-
-    # CUDA environment for setup.py engine compilation
-    # The Nix CUDA split: nvcc is in cuda_nvcc, headers/libs in cudatoolkit
-    env = {
-      STRATA_NVCC = "${pkgs.cudaPackages_12_9.cuda_nvcc}/bin/nvcc";
-      CUDA_PATH = "${pkgs.cudaPackages_12_9.cudatoolkit}";
-      CUDA_HOME = "${pkgs.cudaPackages_12_9.cudatoolkit}";
-      CUDA_TOOLKIT_ROOT_DIR = "${pkgs.cudaPackages_12_9.cudatoolkit}";
-      CC = "${pkgs.gcc14}/bin/gcc";
-      CXX = "${pkgs.gcc14}/bin/g++";
-      CUDAHOSTCXX = "${pkgs.gcc14}/bin/g++";
-    };
+    nativeBuildInputs = [ appPythonEnv pkgs.makeWrapper ];
 
     installPhase = ''
       export HOME=$TMPDIR
 
-      mkdir -p $out/bin
-      mkdir -p $out/share/${pname}
-
-      mkdir -p $out/bin/${pname}-env
+      mkdir -p $out/bin $out/bin/${pname}-env $out/share/${pname}
       for f in ${appPythonEnv}/bin/*; do
         ln -s "$f" "$out/bin/${pname}-env/"
       done
 
-      # server.py imports `serve.*` and `strata_control.*`; keep the source layout.
-      mkdir -p $out/share/${pname}
-      cp -r ${../serve} $out/share/${pname}/serve
-      cp -r ${../strata_control} $out/share/${pname}/strata_control
-      cp -r ${../strata_cli} $out/share/${pname}/strata_cli
-      cp -r ${../tools} $out/share/${pname}/tools
+      # The CLI, the server and setup.py share one source layout.
+      for d in serve strata_cli strata_control tools data; do
+        cp -r ${../terminal}/$d $out/share/${pname}/$d
+      done
+      for f in strata.py setup.py requirements.txt; do
+        cp -f ${../terminal}/$f $out/share/${pname}/$f
+      done
       chmod -R u+w $out/share/${pname}
-
-      # Copy setup.py and requirements files for setup command
-      cp -f ${../setup.py} $out/share/${pname}/setup.py
-      cp -f ${./requirements.bak.txt} $out/share/${pname}/requirements.bak.txt
 
       cat > $out/bin/${pname} <<'LAUNCHER'
       #!@BASH@
       export PYTHONPATH=@OUT@/share/@NAME@
-      exec @OUT@/bin/@NAME@-env/python3 @OUT@/share/@NAME@/serve/server.py "$@"
+      exec @OUT@/bin/@NAME@-env/python3 @OUT@/share/@NAME@/strata.py "$@"
       LAUNCHER
       sed -i 's|@BASH@|@BASHVAL@|' $out/bin/${pname}
       sed -i "s|@BASHVAL@|${pkgs.bash}/bin/bash|" $out/bin/${pname}
       sed -i "s|@OUT@|$out|g" $out/bin/${pname}
       sed -i "s|@NAME@|${pname}|g" $out/bin/${pname}
       chmod +x $out/bin/${pname}
-
-      # Create setup wrapper (injects CUDA env vars for engine compilation)
-      cat > $out/bin/${pname}-setup <<LAUNCHER
-      #!@BASH@
-      export STRATA_NVCC="${pkgs.cudaPackages_12_9.cuda_nvcc}/bin/nvcc"
-      export CUDA_PATH="${pkgs.cudaPackages_12_9.cudatoolkit}"
-      export CUDA_HOME="${pkgs.cudaPackages_12_9.cudatoolkit}"
-      export CUDA_TOOLKIT_ROOT_DIR="${pkgs.cudaPackages_12_9.cudatoolkit}"
-      export CC="${pkgs.gcc14}/bin/gcc"
-      export CXX="${pkgs.gcc14}/bin/g++"
-      export CUDAHOSTCXX="${pkgs.gcc14}/bin/g++"
-      export PATH="${pkgs.cudaPackages_12_9.cuda_nvcc}/bin:${pkgs.cudaPackages_12_9.cudatoolkit}/bin:$PATH"
-      exec @OUT@/bin/@NAME@-env/python3 @OUT@/share/@NAME@/setup.py "$@"
-      LAUNCHER
-      sed -i 's|@BASH@|@BASHVAL@|' $out/bin/${pname}-setup
-      sed -i "s|@BASHVAL@|${pkgs.bash}/bin/bash|" $out/bin/${pname}-setup
-      sed -i "s|@OUT@|$out|g" $out/bin/${pname}-setup
-      sed -i "s|@NAME@|${pname}|g" $out/bin/${pname}-setup
-      chmod +x $out/bin/${pname}-setup
     '';
 
     meta = with lib; {
@@ -546,6 +479,32 @@ let
       platforms = platforms.all;
     };
   });
+
+  # -- Qwen4 engine as a component ------------------------------------------
+  # A shape engine compiled by Nix, laid out where strata_control/shape_engine.py
+  # looks for it. The manifest is hashed in the same derivation so a start never
+  # downloads or builds an engine.
+  qwen4Engine = mkEngine {
+    backend = "cuda";
+    cudaArches = [ "60" ];
+    geometry = "q4_lite";
+    experimentalSm60 = true;
+  };
+
+  engineComponent = pkgs.runCommand "strata-q4-lite-component" { } ''
+    dir=$out/shapes/q4_lite/engine/0.1.74-linux-x86_64-cuda
+    mkdir -p "$dir"
+    cp ${qwen4Engine}/bin/strata "$dir/strata"
+    sha=$(sha256sum "$dir/strata" | cut -d' ' -f1)
+    bytes=$(stat -c%s "$dir/strata")
+    cat > "$dir/engine-component.json" <<EOF
+    {"schema_version":2,"id":"strata-q4-lite","name":"strata-q4-lite","shape":"q4_lite",
+     "version":"0.1.74","platform":"linux-x86_64","backend":"cuda","archs":["sm_60"],
+     "build_id":"nix-cuda12.9-q4_lite","min_driver":{},"min_runtime":"0.1.74",
+     "entrypoint":"strata","files":[{"path":"strata","sha256":"$sha","bytes":$bytes}],
+     "signature":null}
+    EOF
+  '';
 
   # -- Presets --------------------------------------------------------------
   engine-cpu = mkEngine { backend = "cpu"; };
@@ -561,6 +520,6 @@ in
 # mkEngine / mkVision are callable builders, not packages (see flake.nix).
 {
   default = desktopPkg;
-  inherit desktopPkg servePkg engine-cpu engine-cuda engine-rocm
+  inherit desktopPkg servePkg engineComponent engine-cpu engine-cuda engine-rocm
           vision-cpu vision-cuda mkEngine mkVision;
 }

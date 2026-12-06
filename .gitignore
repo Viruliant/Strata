@@ -130,3 +130,5 @@ _tmp_audit/
 
 # Nix build symlink
 /result
+# Local state of the Nix dev shell (setup.py runs in CONTROL mode here)
+/nix/.strata-install/
