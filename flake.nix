@@ -10,8 +10,17 @@
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       perSystem = { system, pkgs, ... }:
         let
-          # Default: Desktop app (Tauri) for `nix run`
-          pkg = pkgs.callPackage ./nix/package.nix { };
+          # Default: Desktop app (Tauri) for `nix run`.
+          #
+          # To target Tesla P100 (sm_60). leave the list empty to use every CUDA
+          # architecture advertised by nixpkgs. Pascal is not in that list, so
+          # P100 and other pre-Turing users must keep an explicit override.
+          # CUDA 13 dropped sm_60, so the P100 override also selects the CUDA
+          # 12.9 package set; nix/package.nix itself stays hardware agnostic.
+          pkg = pkgs.callPackage ./nix/package.nix {
+#             gpuTargets = [ "60" ]; # targets Tesla P100 (sm_60)
+#             cudaPackages = pkgs.cudaPackages_12_9;
+          };
         in {
           _module.args.pkgs = import inputs.nixpkgs {
             inherit system;

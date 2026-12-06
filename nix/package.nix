@@ -13,13 +13,13 @@
 # Usage:
 #   nix run                                     # Desktop app (Tauri)
 #   nix build .#servePkg                        # Python server environment
-#   nix build .#engine-cuda                     # CUDA engine (sm_60, flash_next)
+#   nix build .#engine-cuda                     # CUDA engine for the selected targets
 #   nix build .#vision-cuda                     # CUDA image encoder
 #   nix develop                                 # Dev shell with locked Python env
 #
 # Variants via callPackage or .override:
-#   strata = pkgs.callPackage ./nix/package.nix { cudaArch = "120"; };
-#   strata-cuda = strata.override { cudaArch = "75"; };
+#   strata = pkgs.callPackage ./nix/package.nix { gpuTargets = [ "120" ]; };
+#   strata-cuda = strata.override { gpuTargets = [ "75" ]; };
 #   engine = strata.mkEngine {
 #     backend = "cuda";
 #     cudaArches = [ "75" "86" ];
@@ -27,6 +27,10 @@
 #     experimentalSm60 = false;      # a non-flash shape and SM60 need a source fix
 #   };
 #   vision = strata.mkVision { backend = "cuda"; cudaArches = [ "75" "86" ]; };
+#
+# Leave gpuTargets empty to use every architecture advertised by nixpkgs'
+# cudaPackages.flags.cudaCapabilities.  Cards that nixpkgs does not advertise
+# still need an explicit target (for example a Tesla P100: [ "60" ]).
 #
 # nixpkgs config (unfree + CUDA) comes from flake.nix via _module.args.pkgs,
 # so callers must pass a pkgs with that config enabled.
@@ -45,13 +49,50 @@
 
 { pkgs
 , backend ? "cuda"
-, cudaArch ? "60"
+, gpuTargets ? [ ]
+, cudaPackages ? pkgs.cudaPackages
+, rocmPackages ? pkgs.rocmPackages
+, engineVersion ? "0.1.74"
+, appVersion ? "0.2.28"
 }:
 
 let
   inherit (pkgs) lib;
 
   projectName = "strata";
+
+  # -- Hardware --------------------------------------------------------------
+  # `gpuTargets` is the only hardware-specific input. Leave it empty to use
+  # every CUDA architecture nixpkgs advertises; set it in flake.nix for a
+  # particular card (Pascal sm_60 is not in cudaCapabilities, so P100 users
+  # must set gpuTargets = [ "60" ] themselves).
+  isCuda = backend == "cuda";
+  isRocm = backend == "rocm";
+
+  cmakeArch = a: lib.replaceStrings [ "." "+PTX" ] [ "" "" ] a;
+  supportedCudaArches = map cmakeArch (cudaPackages.flags.cudaCapabilities or [ ]);
+  targetArches = if gpuTargets == [ ] then supportedCudaArches else map cmakeArch gpuTargets;
+
+  archNumber = a:
+    let m = builtins.match "^([0-9]+)" a;
+    in if m == null then 999 else lib.toInt (builtins.head m);
+  hasBelowSm75 = arches: lib.any (a: archNumber a < 75) arches;
+
+  defaultHipArches = (rocmPackages.clr or { }).localGpuTargets
+    or ((rocmPackages.clr or { }).gpuTargets or [ ]);
+  targetHipArches = if gpuTargets == [ ] then defaultHipArches else gpuTargets;
+
+  # nixpkgs' cudatoolkit output is already a merged CUDA root (nvcc, headers
+  # and libraries); use it as CUDA_HOME instead of merging it a second time.
+  cudaRoot = cudaPackages.cudatoolkit;
+
+  platformName = builtins.replaceStrings
+    [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ]
+    [ "linux-x86_64" "linux-aarch64" "macos-x86_64" "macos-arm64" ]
+    pkgs.stdenv.hostPlatform.system;
+  manifestBackend = if isRocm then "hip" else backend;
+  manifestArches = (lib.optionals (manifestBackend == "cuda") (map (a: "sm_" + a) targetArches))
+    ++ (lib.optionals (manifestBackend == "hip") targetHipArches);
 
   # -- pyproject-nix ecosystem ----------------------------------------------
   pyproject-nix = import (pkgs.fetchgit {
@@ -112,11 +153,11 @@ let
     # Host frontend: builds the React/Vite UI
     hostDist = pkgs.buildNpmPackage {
       pname = "strata-host";
-      version = "0.2.28";
+      version = appVersion;
       src = ../app/host;
       npmDeps = pkgs.fetchNpmDeps {
         src = ../app/host;
-        hash = "sha256-Y64w7UCnm3ZOhabqLkITsbC8n0HqzGZmY4cOkV67U+M=";
+        hash = "sha256-2CtpLKkbu6o/K7KkYdlf5C2RY1LiWIwFQP3Qdh0/ZVQ=";
       };
 
       buildPhase = "npm run build";
@@ -127,7 +168,7 @@ let
     # Tauri app: Rust build that packages the frontend + Rust binary
     tauriSrc = pkgs.rustPlatform.buildRustPackage {
       pname = "strata-desktop-src";
-      version = "0.2.28";
+      version = appVersion;
       src = ../app/desktop/src-tauri;
       doCheck = false;  # placeholder server triggers test failure
 
@@ -148,7 +189,7 @@ let
 
       # Linux: GTK + WebKitGTK for the window
       # macOS: Cocoa + WebKit
-      buildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [
+      buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
         pkgs.gtk3
         pkgs.webkitgtk_4_1
         pkgs.libnotify
@@ -177,7 +218,7 @@ let
         pkgs.openssl
         pkgs.zlib
         pkgs.zstd
-      ] ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [
+      ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
         pkgs.cocoa
         pkgs.webkitgtk
       ];
@@ -218,7 +259,7 @@ let
 
   in pkgs.stdenv.mkDerivation {
     pname = "strata-desktop";
-    version = "0.2.28";
+    version = appVersion;
     src = tauriSrc;
 
     nativeBuildInputs = [ pkgs.makeWrapper ];
@@ -242,8 +283,8 @@ let
           '<dict>' \
           '  <key>CFBundleName</key><string>Strata</string>' \
           '  <key>CFBundleIdentifier</key><string>ai.strata.desktop</string>' \
-          '  <key>CFBundleVersion</key><string>0.2.28</string>' \
-          '  <key>CFBundleShortVersionString</key><string>0.2.28</string>' \
+          '  <key>CFBundleVersion</key><string>${appVersion}</string>' \
+          '  <key>CFBundleShortVersionString</key><string>${appVersion}</string>' \
           '  <key>CFBundleExecutable</key><string>Strata</string>' \
           '  <key>CFBundlePackageType</key><string>APPL</string>' \
           '  <key>CFBundleIconFile</key><string>Icon</string>' \
@@ -267,22 +308,23 @@ let
   #   geometryFile = a header outside the tree → -DSTRATA_GEOMETRY_FILE=<path>
   #   experimentalSm60 = false for a non-flash shape: qsa_pattn.cu hardcodes
   #                      flash-next when STRATA_EXPERIMENTAL_SM60 is on.
-  # `cudaArch` from the package arguments stays as the single-arch shortcut.
+  # Arch defaults come from the package arguments above, never from a
+  # hardcoded GPU generation here.
   mkEngine =
     { backend
-    , cudaArch ? "60"
-    , cudaArches ? [ cudaArch ]
+    , cudaArches ? targetArches
+    , hipArches ? targetHipArches
     , geometry ? "flash_next"
     , geometryFile ? null
-    , experimentalSm60 ? true
+    , experimentalSm60 ? (backend == "cuda" && hasBelowSm75 cudaArches)
     , extraCmakeFlags ? [ ]
     }:
     let
       isCuda = backend == "cuda";
       isRocm = backend == "rocm";
 
-      # GCC 14 for CUDA (nvcc rejects GCC > 14)
-      stdenv = if isCuda then pkgs.gcc14Stdenv else pkgs.stdenv;
+      # nixpkgs keeps the host compiler nvcc accepts in cudaPackages.
+      stdenv = if isCuda then cudaPackages.backendStdenv else pkgs.stdenv;
 
       cmakeFlags = [
         "-DSTRATA_BUILD_TESTS=OFF"
@@ -297,10 +339,10 @@ let
         # unless this is set; see cmake/backends/cuda.cmake.
         "-DSTRATA_EXPERIMENTAL_SM60=ON"
       ])
-      ++ lib.optionals isRocm [
+      ++ lib.optionals isRocm ([
         "-DSTRATA_ENABLE_HIP=ON"
-        "-DCMAKE_HIP_ARCHITECTURES=gfx1100"
-      ]
+        "-DCMAKE_HIP_ARCHITECTURES=${lib.concatStringsSep ";" hipArches}"
+      ])
       ++ lib.optionals (geometry != "flash_next" || geometryFile != null) [
         (if geometryFile != null then "-DSTRATA_GEOMETRY_FILE=${geometryFile}"
          else "-DSTRATA_GEOMETRY=${geometry}")
@@ -308,42 +350,41 @@ let
       ++ extraCmakeFlags;
 
       pname = "strata-engine";
-      version = "0.1.74";
 
     in
     stdenv.mkDerivation (rec {
       pname = "strata-engine";
-      version = "0.1.74";
+      version = engineVersion;
       src = ../engine;
 
       nativeBuildInputs = [
         pkgs.cmake
         pkgs.ninja
         pkgs.makeWrapper
-      ] ++ lib.optionals isCuda [ pkgs.cudaPackages_12_9.cuda_nvcc ];
+      ] ++ lib.optionals isCuda [ cudaPackages.cuda_nvcc ];
 
       buildInputs =
         lib.optionals isCuda [
-          pkgs.cudaPackages_12_9.cudatoolkit
-          pkgs.cudaPackages_12_9.libcublas
+          cudaPackages.cudatoolkit
+          cudaPackages.libcublas
         ]
         ++ lib.optionals isRocm [
-          pkgs.rocmPackages.rocm-runtime
-          pkgs.rocmPackages.clr
-          pkgs.rocmPackages.rocblas
-          pkgs.rocmPackages.miopen
+          rocmPackages.rocm-runtime
+          rocmPackages.clr
+          rocmPackages.rocblas
+          rocmPackages.miopen
         ];
 
       inherit cmakeFlags;
 
       # Environment variables the build scripts expect
       env = lib.optionalAttrs isCuda {
-        CUDA_HOME = "${pkgs.cudaPackages_12_9.cudatoolkit}";
-        CUDA_PATH = "${pkgs.cudaPackages_12_9.cudatoolkit}";
-        CUDAHOSTCXX = "${pkgs.gcc14}/bin/g++";
+        CUDA_HOME = "${cudaRoot}";
+        CUDA_PATH = "${cudaRoot}";
+        CUDAHOSTCXX = "${stdenv.cc}/bin/g++";
       } // lib.optionalAttrs isRocm {
-        ROCM_PATH = "${pkgs.rocmPackages.rocm-runtime}";
-        HIP_PATH = "${pkgs.rocmPackages.clr}";
+        ROCM_PATH = "${rocmPackages.rocm-runtime}";
+        HIP_PATH = "${rocmPackages.clr}";
       };
 
       installPhase = ''
@@ -372,16 +413,15 @@ let
   # tools/vision is its own CMake project; its GPU backend must match the engine's.
   mkVision =
     { backend ? "cuda"
-    , cudaArch ? "60"
-    , cudaArches ? [ cudaArch ]
-    , hipArches ? [ "gfx1100" ]
+    , cudaArches ? targetArches
+    , hipArches ? targetHipArches
     , extraCmakeFlags ? [ ]
     }:
     let
       isCuda = backend == "cuda";
       isRocm = backend == "rocm";
 
-      stdenv = if isCuda then pkgs.gcc14Stdenv else pkgs.stdenv;
+      stdenv = if isCuda then cudaPackages.backendStdenv else pkgs.stdenv;
       exe = if isRocm then "strata-vision-hip" else "strata-vision";
 
       cmakeFlags = [
@@ -396,25 +436,25 @@ let
     in
     stdenv.mkDerivation {
       pname = "strata-vision";
-      version = "0.1.74";
+      version = engineVersion;
       src = ../terminal/tools/vision;
 
       nativeBuildInputs = [
         pkgs.cmake
         pkgs.ninja
-      ] ++ lib.optionals isCuda [ pkgs.cudaPackages_12_9.cuda_nvcc ];
+      ] ++ lib.optionals isCuda [ cudaPackages.cuda_nvcc ];
 
       buildInputs = lib.optionals isCuda [
-        pkgs.cudaPackages_12_9.cudatoolkit
-        pkgs.cudaPackages_12_9.libcublas
+        cudaPackages.cudatoolkit
+        cudaPackages.libcublas
       ];
 
       inherit cmakeFlags;
 
       env = lib.optionalAttrs isCuda {
-        CUDA_HOME = "${pkgs.cudaPackages_12_9.cudatoolkit}";
-        CUDA_PATH = "${pkgs.cudaPackages_12_9.cudatoolkit}";
-        CUDAHOSTCXX = "${pkgs.gcc14}/bin/g++";
+        CUDA_HOME = "${cudaRoot}";
+        CUDA_PATH = "${cudaRoot}";
+        CUDAHOSTCXX = "${stdenv.cc}/bin/g++";
       };
 
       buildPhase = ''
@@ -439,7 +479,7 @@ let
   # built by Nix below, so nothing here downloads, pip-installs or compiles.
   servePkg = pkgs.stdenv.mkDerivation (rec {
     pname = "strata";
-    version = "0.2.28";
+    version = appVersion;
     src = ../.;
     mainProgram = "${pname}";
 
@@ -482,37 +522,43 @@ let
 
   # -- Qwen4 engine as a component ------------------------------------------
   # A shape engine compiled by Nix, laid out where strata_control/shape_engine.py
-  # looks for it. The manifest is hashed in the same derivation so a start never
-  # downloads or builds an engine.
+  # looks for it. The manifest is generated from the build inputs and hashed in
+  # the same derivation, so a start never downloads or builds an engine.
+  q4Shape = "q4_lite";
   qwen4Engine = mkEngine {
-    backend = "cuda";
-    cudaArches = [ "60" ];
-    geometry = "q4_lite";
-    experimentalSm60 = true;
+    inherit backend;
+    geometry = q4Shape;
   };
 
-  engineComponent = pkgs.runCommand "strata-q4-lite-component" { } ''
-    dir=$out/shapes/q4_lite/engine/0.1.74-linux-x86_64-cuda
-    mkdir -p "$dir"
-    cp ${qwen4Engine}/bin/strata "$dir/strata"
-    sha=$(sha256sum "$dir/strata" | cut -d' ' -f1)
-    bytes=$(stat -c%s "$dir/strata")
-    cat > "$dir/engine-component.json" <<EOF
-    {"schema_version":2,"id":"strata-q4-lite","name":"strata-q4-lite","shape":"q4_lite",
-     "version":"0.1.74","platform":"linux-x86_64","backend":"cuda","archs":["sm_60"],
-     "build_id":"nix-cuda12.9-q4_lite","min_driver":{},"min_runtime":"0.1.74",
-     "entrypoint":"strata","files":[{"path":"strata","sha256":"$sha","bytes":$bytes}],
-     "signature":null}
-    EOF
-  '';
+  engineComponent =
+    let
+      componentId = "strata-" + lib.replaceStrings [ "_" ] [ "-" ] q4Shape;
+      toolkitVersion = cudaPackages.cudaMajorMinorVersion or "";
+      buildId = "nix-${manifestBackend}" + lib.optionalString isCuda toolkitVersion + "-${q4Shape}";
+      packageDir = "${engineVersion}-${platformName}-${manifestBackend}";
+    in
+    pkgs.runCommand "strata-q4-lite-component" { } ''
+      dir=$out/shapes/${q4Shape}/engine/${packageDir}
+      mkdir -p "$dir"
+      cp ${qwen4Engine}/bin/strata "$dir/strata"
+      sha=$(sha256sum "$dir/strata" | cut -d' ' -f1)
+      bytes=$(stat -c%s "$dir/strata")
+      cat > "$dir/engine-component.json" <<EOF
+      {"schema_version":2,"id":"${componentId}","name":"${componentId}","shape":"${q4Shape}",
+       "version":"${engineVersion}","platform":"${platformName}","backend":"${manifestBackend}","archs":${builtins.toJSON manifestArches},
+       "build_id":"${buildId}","min_driver":{},"min_runtime":"${engineVersion}",
+       "entrypoint":"strata","files":[{"path":"strata","sha256":"$sha","bytes":$bytes}],
+       "signature":null}
+      EOF
+    '';
 
   # -- Presets --------------------------------------------------------------
   engine-cpu = mkEngine { backend = "cpu"; };
-  engine-cuda = mkEngine { backend = "cuda"; inherit cudaArch; };
+  engine-cuda = mkEngine { backend = "cuda"; };
   engine-rocm = mkEngine { backend = "rocm"; };
 
   vision-cpu = mkVision { backend = "cpu"; };
-  vision-cuda = mkVision { backend = "cuda"; inherit cudaArch; };
+  vision-cuda = mkVision { backend = "cuda"; };
 
 in
 
